@@ -10,11 +10,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
-import { open, rename, unlink } from 'node:fs/promises';
+import { existsSync, mkdirSync, readdirSync, renameSync, type Stats, statSync, unlinkSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { assertDeclaredPooling, POOLING_NAMES, type PoolingName } from './gguf.js';
-import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -735,10 +733,8 @@ async function resolveModelPath(dir: string, modelName: string): Promise<string>
 }
 
 /**
- * A `.downloading` lock untouched for this long is considered abandoned and is
- * reclaimed. An active download keeps the lock file's mtime fresh — the bytes
- * stream into it — so only a dead owner (SIGKILL / OOM / power loss mid-download)
- * leaves it unmoving.
+ * Writes keep the lock's mtime fresh. Reclaim a download that wrote nothing
+ * for LOCK_STALE_MS (a dead owner or a stalled stream).
  */
 const LOCK_STALE_MS = 60_000;
 
@@ -749,9 +745,8 @@ const DOWNLOAD_WAIT_TIMEOUT_MS = 300_000;
  * Download a model from Hugging Face.
  *
  * Cross-worker coordination: exclusive creation of `<file>.downloading` elects
- * one downloader; the rest poll. A lock whose owner died is reclaimed after
- * `LOCK_STALE_MS`, and a waiter whose winner failed (lock vanished, no final
- * file) retakes the lock and retries rather than timing out.
+ * one downloader. A stalled owner that detects a takeover does not publish.
+ * Waiters poll and retry if the lock vanishes without a final file.
  */
 export async function downloadModel(dir: string, modelName = 'nomic-embed-text'): Promise<string> {
 	const config = MODELS[modelName];
@@ -787,7 +782,6 @@ export async function downloadModel(dir: string, modelName = 'nomic-embed-text')
 		// We won the lock — download the model
 		try {
 			console.log(`[harper-fabric-embeddings] Downloading ${config.file} from Hugging Face...`);
-			await lockHandle.close();
 
 			const url = `https://huggingface.co/${config.repo}/resolve/${config.revision}/${config.file}`;
 			// HuggingFace 403s anonymous large-file (CDN) downloads in some
@@ -808,16 +802,13 @@ export async function downloadModel(dir: string, modelName = 'nomic-embed-text')
 			}
 
 			const hash = createHash('sha256');
-			const hashStream = new Transform({
-				transform(chunk, _encoding, callback) {
-					hash.update(chunk);
-					callback(null, chunk);
-				},
-			});
-			const fileStream = createWriteStream(tmpPath);
-			await pipeline(response.body!, hashStream, fileStream);
+			for await (const chunk of response.body!) {
+				hash.update(chunk);
+				await lockHandle.writeFile(chunk);
+			}
 			const sha256 = hash.digest('hex');
-			const size = fileStream.bytesWritten;
+			const lock = await lockHandle.stat();
+			const { size } = lock;
 			if (size !== config.size || sha256 !== config.sha256) {
 				throw new Error(
 					`harper-fabric-embeddings: downloaded ${config.file} for ${modelName} does not match the pinned revision ${config.revision}: ` +
@@ -826,19 +817,34 @@ export async function downloadModel(dir: string, modelName = 'nomic-embed-text')
 				);
 			}
 
-			// Rename to final path (atomic on same filesystem)
-			await rename(tmpPath, destPath);
+			if (!ownsLock(tmpPath, lock)) {
+				console.warn(`[harper-fabric-embeddings] Download lock taken over: ${tmpPath}`);
+				continue;
+			}
+			// The last write refreshed mtime. A new takeover needs LOCK_STALE_MS
+			// of inactivity, so rename atomically on the same filesystem without yielding.
+			renameSync(tmpPath, destPath);
 			console.log(`[harper-fabric-embeddings] Downloaded ${config.file} to ${destPath}`);
 		} catch (err) {
-			await unlink(tmpPath).catch(() => {});
+			try {
+				if (ownsLock(tmpPath, await lockHandle.stat())) unlinkSync(tmpPath);
+			} catch {
+				// Preserve the download error if cleanup fails.
+			}
 			throw err;
+		} finally {
+			await lockHandle.close();
 		}
 
 		return destPath;
 	}
 }
 
-/** Remove a `.downloading` lock whose owner died (no mtime movement for `LOCK_STALE_MS`). */
+function ownsLock(tmpPath: string, lock: Stats): boolean {
+	const current = statSync(tmpPath, { throwIfNoEntry: false });
+	return current?.dev === lock.dev && current.ino === lock.ino;
+}
+
 function reclaimStaleLock(tmpPath: string): void {
 	try {
 		if (Date.now() - statSync(tmpPath).mtimeMs > LOCK_STALE_MS) {
