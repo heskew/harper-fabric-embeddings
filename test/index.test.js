@@ -7,12 +7,15 @@
  * Without MODEL_PATH, only unit tests (error handling, binary discovery) run.
  */
 
-import { describe, it, before, after, afterEach } from 'node:test';
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { createHash, Hash } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import fsPromises, { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { _models } from '../dist/engine.js';
 import {
 	init,
 	embed,
@@ -71,6 +74,17 @@ describe('error handling', () => {
 });
 
 describe('downloadModel', () => {
+	it('pins the shipped model revisions, sizes and SHA-256 digests', () => {
+		const v1 = _models['nomic-embed-text'];
+		assert.equal(v1.revision, '0188c9bf409793f810680a5a431e7b899c46104c');
+		assert.equal(v1.size, 84106624);
+		assert.equal(v1.sha256, 'd4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac');
+		const v2 = _models['nomic-embed-text-v2-moe'];
+		assert.equal(v2.revision, 'ffbcf4c99e5d617dda10ec8c0e9f75754b0cbb80');
+		assert.equal(v2.size, 344120288);
+		assert.equal(v2.sha256, 'b5fb2811647b8ef461519a68a3bf67014a84a66a130c8a2af9413ff9f06d3f22');
+	});
+
 	it('throws for unknown model name', async () => {
 		await assert.rejects(() => downloadModel('/tmp', 'nonexistent-model'), /Unknown model/);
 	});
@@ -89,7 +103,7 @@ describe('downloadModel', () => {
 		}
 	});
 
-	it('only one worker downloads when lock file exists', async () => {
+	it('waits for another worker to publish while the lock is fresh', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'hfe-test-'));
 		try {
 			// Create the .downloading lock file to simulate another worker downloading
@@ -523,8 +537,22 @@ describe('decodeAndEmbed', () => {
 	});
 });
 
-describe('download lock recovery', () => {
+describe('download verification and lock recovery', () => {
 	const originalFetch = globalThis.fetch;
+
+	function sha256(content) {
+		return createHash('sha256').update(content).digest('hex');
+	}
+
+	beforeEach(() => {
+		_models.fixture = {
+			repo: 'test/fixture',
+			file: 'fixture.gguf',
+			revision: '0123456789abcdef0123456789abcdef01234567',
+			size: 16,
+			sha256: sha256('fake-model-bytes'),
+		};
+	});
 
 	function fakeFetch(content) {
 		globalThis.fetch = async () => new Response(content);
@@ -532,21 +560,358 @@ describe('download lock recovery', () => {
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
+		delete _models.fixture;
+	});
+
+	function downloadDir(t) {
+		const dir = mkdtempSync(join(tmpdir(), 'hfe-test-'));
+		t.after(() => rm(dir, { recursive: true }));
+		return dir;
+	}
+
+	function gatedResponse(first, last) {
+		const paused = Promise.withResolvers();
+		const gate = Promise.withResolvers();
+		const stream = new ReadableStream(
+			{
+				start(controller) {
+					controller.enqueue(Buffer.from(first));
+				},
+				async pull(controller) {
+					paused.resolve();
+					await gate.promise;
+					controller.enqueue(Buffer.from(last));
+					controller.close();
+				},
+			},
+			{ highWaterMark: 0 }
+		);
+		return { response: new Response(stream), paused: paused.promise, release: gate.resolve };
+	}
+
+	async function checkedDownload(dir) {
+		const result = await downloadModel(dir, 'fixture');
+		assert.equal(result, join(dir, 'fixture.gguf'));
+		const bytes = readFileSync(result);
+		assert.equal(bytes.length, _models.fixture.size);
+		assert.equal(sha256(bytes), _models.fixture.sha256);
+		assert.equal(bytes.toString(), 'fake-model-bytes');
+	}
+
+	it('hashes and writes the first chunk from the pinned revision before requesting the next', async (t) => {
+		const dir = downloadDir(t);
+		const chunks = gatedResponse('fake-model-', 'bytes');
+		const update = t.mock.method(Hash.prototype, 'update');
+		globalThis.fetch = async (url) => {
+			assert.equal(url, `https://huggingface.co/test/fixture/resolve/${_models.fixture.revision}/fixture.gguf`);
+			return chunks.response;
+		};
+		const download = checkedDownload(dir);
+		try {
+			await Promise.race([chunks.paused, download]);
+			const [part] = readdirSync(dir).filter((name) => name.endsWith('.part'));
+			assert.match(part, /^fixture\.gguf\.\d+\.[0-9a-f]{32}\.part$/);
+			assert.equal(part.split('.')[2], String(process.pid));
+			assert.equal(readFileSync(join(dir, part), 'utf8'), 'fake-model-');
+			assert.equal(readFileSync(join(dir, 'fixture.gguf.downloading')).length, 0);
+			assert.ok(!readdirSync(dir).includes('fixture.gguf'));
+			assert.deepEqual(
+				update.mock.calls.map((call) => call.arguments[0]),
+				[Buffer.from('fake-model-')]
+			);
+		} finally {
+			chunks.release();
+			await download;
+		}
+		assert.deepEqual(readdirSync(dir), ['fixture.gguf']);
+	});
+
+	for (const [title, replacementFirst, corrupt] of [
+		['publishes verified bytes when the original finishes first', false, false],
+		['publishes verified bytes in two requests when the replacement finishes first', true, false],
+		['keeps the verified file when the replacement fails verification after publication', false, true],
+	]) {
+		it(title, async (t) => {
+			const dir = downloadDir(t);
+			const first = gatedResponse('fake-model-', 'bytes');
+			const second = gatedResponse('fake-', corrupt ? 'model-byteS' : 'model-bytes');
+			const responses = [first.response, second.response];
+			let requests = 0;
+			globalThis.fetch = async () => responses[requests++];
+
+			const a = checkedDownload(dir);
+			let b;
+			try {
+				await Promise.race([first.paused, a]);
+				for (const name of readdirSync(dir)) utimesSync(join(dir, name), 1, 1);
+				b = corrupt
+					? assert.rejects(downloadModel(dir, 'fixture'), /does not match the pinned revision/)
+					: checkedDownload(dir);
+				await Promise.race([second.paused, b]);
+				assert.ok(!readdirSync(dir).includes('fixture.gguf'));
+				if (replacementFirst) {
+					second.release();
+					await b;
+					first.release();
+					await a;
+				} else {
+					first.release();
+					await a;
+					second.release();
+					await b;
+				}
+				assert.equal(requests, 2);
+				assert.equal(readFileSync(join(dir, 'fixture.gguf'), 'utf8'), 'fake-model-bytes');
+				assert.deepEqual(readdirSync(dir), ['fixture.gguf']);
+			} finally {
+				first.release();
+				second.release();
+				await Promise.allSettled([a, b]);
+			}
+		});
+	}
+
+	it('skips the fetch if the model appears during lock acquisition', async (t) => {
+		const dir = downloadDir(t);
+		globalThis.fetch = async () => assert.fail('unexpected download');
+		const download = checkedDownload(dir);
+		writeFileSync(join(dir, 'fixture.gguf'), 'fake-model-bytes');
+		await download;
+		assert.deepEqual(readdirSync(dir), ['fixture.gguf']);
+	});
+
+	it('sweeps a stale part after process exit and keeps fresh and unrelated files', async (t) => {
+		const dir = downloadDir(t);
+		const child = spawnSync(process.execPath, ['-e', '']);
+		assert.equal(child.status, 0);
+		const suffix = `${child.pid}.${'a'.repeat(32)}.part`;
+		const old = `fixture.gguf.${suffix}`;
+		const other = `other.gguf.${suffix}`;
+		const unrelated = `fixture.gguf.${child.pid}.abc.part`;
+		const fresh = `fixture.gguf.${child.pid}.${'b'.repeat(32)}.part`;
+		const padded = `fixture.gguf.0${child.pid}.${'a'.repeat(32)}.part`;
+		for (const name of [old, other, unrelated, padded]) {
+			writeFileSync(join(dir, name), 'old');
+			utimesSync(join(dir, name), 1, 1);
+		}
+		writeFileSync(join(dir, fresh), 'fresh');
+		fakeFetch('fake-model-bytes');
+		await checkedDownload(dir);
+		assert.deepEqual(readdirSync(dir).sort(), ['fixture.gguf', fresh, other, unrelated, padded].sort());
+	});
+
+	it('keeps stale parts of live owners without probing its own pid', async (t) => {
+		const dir = downloadDir(t);
+		const parts = [process.pid, process.ppid].map((pid) => `fixture.gguf.${pid}.${'a'.repeat(32)}.part`);
+		for (const name of parts) {
+			writeFileSync(join(dir, name), 'old');
+			utimesSync(join(dir, name), 1, 1);
+		}
+		const kill = t.mock.method(process, 'kill');
+		fakeFetch('fake-model-bytes');
+		await checkedDownload(dir);
+		assert.deepEqual(readdirSync(dir).sort(), ['fixture.gguf', ...parts].sort());
+		assert.deepEqual(
+			kill.mock.calls.map((call) => call.arguments),
+			[[process.ppid, 0]]
+		);
+	});
+
+	for (const code of ['EPERM', 'EINVAL']) {
+		it(`keeps stale parts whose owner probe fails with ${code}`, async (t) => {
+			const dir = downloadDir(t);
+			const part = `fixture.gguf.${process.ppid}.${'b'.repeat(32)}.part`;
+			writeFileSync(join(dir, part), 'old');
+			utimesSync(join(dir, part), 1, 1);
+			const kill = t.mock.method(process, 'kill', () => {
+				throw Object.assign(new Error(`probe failed: ${code}`), { code });
+			});
+			fakeFetch('fake-model-bytes');
+			await checkedDownload(dir);
+			assert.deepEqual(
+				kill.mock.calls.map((call) => call.arguments),
+				[[process.ppid, 0]]
+			);
+			assert.ok(readdirSync(dir).includes(part));
+		});
+	}
+
+	it('refreshes an aged lock on the next chunk so another worker waits', async (t) => {
+		const dir = downloadDir(t);
+		const paused = Promise.withResolvers();
+		const resume = Promise.withResolvers();
+		let now = Date.now();
+		t.mock.method(Date, 'now', () => now);
+		async function* body() {
+			yield Buffer.from('fake-');
+			utimesSync(join(dir, 'fixture.gguf.downloading'), 1, 1);
+			now += 2000;
+			yield Buffer.from('model-');
+			paused.resolve();
+			await resume.promise;
+			yield Buffer.from('bytes');
+		}
+		let requests = 0;
+		globalThis.fetch = async () => (++requests === 1 ? { ok: true, body: body() } : new Response('fake-model-bytes'));
+		const a = checkedDownload(dir);
+		await Promise.race([paused.promise, a]);
+		const waiting = Promise.withResolvers();
+		const { open } = fsPromises;
+		t.mock.method(fsPromises, 'open', async (file, flags) => {
+			try {
+				return await open(file, flags);
+			} catch (err) {
+				waiting.resolve(err.code);
+				throw err;
+			}
+		});
+		const b = checkedDownload(dir);
+		try {
+			assert.equal(await Promise.race([waiting.promise, b]), 'EEXIST');
+			assert.equal(requests, 1);
+		} finally {
+			resume.resolve();
+			await Promise.all([a, b]);
+		}
+	});
+
+	it('preserves the replacement file when a displaced request fails', async (t) => {
+		const dir = downloadDir(t);
+		const lock = join(dir, 'fixture.gguf.downloading');
+		const started = Promise.withResolvers();
+		const stalled = Promise.withResolvers();
+		const current = gatedResponse('fake-model-', 'bytes');
+		globalThis.fetch = async () => {
+			started.resolve();
+			return stalled.promise;
+		};
+		const displaced = downloadModel(dir, 'fixture');
+		await started.promise;
+		utimesSync(lock, 1, 1);
+		globalThis.fetch = async () => current.response;
+		const owner = checkedDownload(dir);
+		await current.paused;
+		fakeFetch('fake-model-bytes');
+		stalled.resolve(new Response('bad'));
+		try {
+			await assert.rejects(displaced, /does not match the pinned revision/);
+			const parts = readdirSync(dir).filter((name) => name.endsWith('.part'));
+			assert.equal(parts.length, 1);
+			assert.equal(readFileSync(join(dir, parts[0]), 'utf8'), 'fake-model-');
+		} finally {
+			current.release();
+			await owner;
+		}
+		assert.deepEqual(readdirSync(dir), ['fixture.gguf']);
+	});
+
+	it('rejects same-size corruption and removes the partial file', async (t) => {
+		const dir = downloadDir(t);
+		fakeFetch('fake-model-byteS');
+		await assert.rejects(downloadModel(dir, 'fixture'), (err) => {
+			assert.ok(err.message.includes('harper-fabric-embeddings'));
+			assert.ok(err.message.includes('fixture.gguf for fixture'));
+			assert.ok(err.message.includes(`pinned revision ${_models.fixture.revision}`));
+			assert.ok(err.message.includes(`expected sha256 ${sha256('fake-model-bytes')} (16 bytes)`));
+			assert.ok(err.message.includes(`got ${sha256('fake-model-byteS')} (16 bytes)`));
+			assert.ok(err.message.includes('Retry'));
+			assert.ok(err.message.includes('report'));
+			return true;
+		});
+		assert.deepEqual(readdirSync(dir), []);
+	});
+
+	it('preserves the mismatch when staging cleanup fails', async (t) => {
+		const dir = downloadDir(t);
+		const { unlink } = fsPromises;
+		let injected = false;
+		t.mock.method(fsPromises, 'unlink', async (file) => {
+			if (file.endsWith('.part')) {
+				injected = true;
+				throw new Error('cleanup failed');
+			}
+			return unlink(file);
+		});
+		fakeFetch('fake-model-byteS');
+		await assert.rejects(downloadModel(dir, 'fixture'), /does not match the pinned revision/);
+		assert.ok(injected);
+		const remaining = readdirSync(dir);
+		assert.equal(remaining.length, 1);
+		assert.ok(remaining[0].endsWith('.part'));
+	});
+
+	function failStagingClose(t) {
+		const { open } = fsPromises;
+		const closed = [];
+		t.mock.method(fsPromises, 'open', async (file, flags) => {
+			const handle = await open(file, flags);
+			const close = handle.close.bind(handle);
+			handle.close = async () => {
+				await close();
+				closed.push(file);
+				if (file.endsWith('.part')) throw new Error('staging close failed');
+			};
+			return handle;
+		});
+		return closed;
+	}
+
+	it('preserves the mismatch when staging close fails', async (t) => {
+		const dir = downloadDir(t);
+		const closed = failStagingClose(t);
+		fakeFetch('fake-model-byteS');
+		await assert.rejects(downloadModel(dir, 'fixture'), /does not match the pinned revision/);
+		assert.equal(closed.length, 2);
+		assert.deepEqual(readdirSync(dir), []);
+	});
+
+	it('rejects without publishing when staging close fails', async (t) => {
+		const dir = downloadDir(t);
+		const closed = failStagingClose(t);
+		fakeFetch('fake-model-bytes');
+		await assert.rejects(downloadModel(dir, 'fixture'), /staging close failed/);
+		assert.equal(closed.length, 2);
+		assert.deepEqual(readdirSync(dir), []);
+	});
+
+	it('rejects extra bytes even when the digest matches', async (t) => {
+		const dir = downloadDir(t);
+		const extra = 'fake-model-bytes!';
+		_models.fixture.sha256 = sha256(extra);
+		fakeFetch(extra);
+		await assert.rejects(downloadModel(dir, 'fixture'), (err) => {
+			assert.ok(err.message.includes(`expected sha256 ${_models.fixture.sha256} (16 bytes)`));
+			assert.ok(err.message.includes(`got ${_models.fixture.sha256} (17 bytes)`));
+			return true;
+		});
+		assert.deepEqual(readdirSync(dir), []);
+	});
+
+	it('rejects a short response even when the digest matches', async (t) => {
+		const dir = downloadDir(t);
+		const short = 'fake-model-byte';
+		_models.fixture.sha256 = sha256(short);
+		fakeFetch(short);
+		await assert.rejects(downloadModel(dir, 'fixture'), (err) => {
+			assert.ok(err.message.includes(`expected sha256 ${_models.fixture.sha256} (16 bytes)`));
+			assert.ok(err.message.includes(`got ${_models.fixture.sha256} (15 bytes)`));
+			return true;
+		});
+		assert.deepEqual(readdirSync(dir), []);
 	});
 
 	it('reclaims a stale .downloading lock left by a dead worker', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'hfe-test-'));
 		try {
-			// A live download keeps the lock's mtime fresh; backdate it to simulate
-			// a worker killed mid-download (SIGKILL/OOM leaves no catch cleanup).
-			const lockFile = join(dir, 'nomic-embed-text-v1.5.Q4_K_M.gguf.downloading');
-			writeFileSync(lockFile, 'partial');
+			// Backdate the lock to simulate a worker killed before cleanup.
+			const lockFile = join(dir, 'fixture.gguf.downloading');
+			writeFileSync(lockFile, '');
 			const past = new Date(Date.now() - 120_000);
 			utimesSync(lockFile, past, past);
 
 			fakeFetch('fake-model-bytes');
-			const result = await downloadModel(dir, 'nomic-embed-text');
-			assert.equal(result, join(dir, 'nomic-embed-text-v1.5.Q4_K_M.gguf'));
+			const result = await downloadModel(dir, 'fixture');
+			assert.equal(result, join(dir, 'fixture.gguf'));
 			assert.equal(readFileSync(result, 'utf8'), 'fake-model-bytes');
 		} finally {
 			await rm(dir, { recursive: true });
@@ -568,9 +933,9 @@ describe('download lock recovery', () => {
 			// makes the no-token half of this test fail spuriously.
 			delete process.env.HUGGING_FACE_HUB_TOKEN;
 			process.env.HF_TOKEN = 'hf_unit_test_token';
-			await downloadModel(dir1, 'nomic-embed-text');
+			await downloadModel(dir1, 'fixture');
 			delete process.env.HF_TOKEN;
-			await downloadModel(dir2, 'nomic-embed-text');
+			await downloadModel(dir2, 'fixture');
 			assert.deepEqual(seen, ['Bearer hf_unit_test_token', undefined]);
 		} finally {
 			if (savedToken === undefined) delete process.env.HF_TOKEN;
@@ -600,14 +965,14 @@ describe('download lock recovery', () => {
 	it('a waiting worker takes over when the downloader fails without producing a file', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'hfe-test-'));
 		try {
-			const lockFile = join(dir, 'nomic-embed-text-v1.5.Q4_K_M.gguf.downloading');
+			const lockFile = join(dir, 'fixture.gguf.downloading');
 			writeFileSync(lockFile, '');
 			// Simulate the winning worker dying: lock vanishes, no final file appears
 			setTimeout(() => unlinkSync(lockFile), 300);
 
-			fakeFetch('recovered-model-bytes');
-			const result = await downloadModel(dir, 'nomic-embed-text');
-			assert.equal(readFileSync(result, 'utf8'), 'recovered-model-bytes');
+			fakeFetch('fake-model-bytes');
+			const result = await downloadModel(dir, 'fixture');
+			assert.equal(readFileSync(result, 'utf8'), 'fake-model-bytes');
 		} finally {
 			await rm(dir, { recursive: true });
 		}

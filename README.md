@@ -185,6 +185,7 @@ Two models are built in:
 | `nomic-embed-text-v2-moe` | nomic-ai/nomic-embed-text-v2-moe | Q4_K_M       |
 
 Models are resolved in order: HuggingFace-prefixed filename, bare filename, stem match scan, then download from HuggingFace.
+Downloads are pinned to a revision and checked against the expected size and SHA-256 digest.
 
 HuggingFace may reject anonymous large-file downloads (HTTP 403). Set
 `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`) to a free account token and the
