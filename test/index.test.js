@@ -11,7 +11,7 @@ import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, Hash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import fsPromises, { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { _models } from '../dist/engine.js';
@@ -608,8 +608,12 @@ describe('download verification and lock recovery', () => {
 		const download = checkedDownload(dir);
 		try {
 			await Promise.race([chunks.paused, download]);
-			assert.deepEqual(readdirSync(dir), ['fixture.gguf.downloading']);
-			assert.equal(readFileSync(join(dir, 'fixture.gguf.downloading'), 'utf8'), 'fake-model-');
+			const [part] = readdirSync(dir).filter((name) => name.endsWith('.part'));
+			assert.match(part, /^fixture\.gguf\.\d+\.[0-9a-f]+\.part$/);
+			assert.equal(part.split('.')[2], String(process.pid));
+			assert.equal(readFileSync(join(dir, part), 'utf8'), 'fake-model-');
+			assert.equal(readFileSync(join(dir, 'fixture.gguf.downloading')).length, 0);
+			assert.ok(!readdirSync(dir).includes('fixture.gguf'));
 			assert.deepEqual(
 				update.mock.calls.map((call) => call.arguments[0]),
 				[Buffer.from('fake-model-')]
@@ -621,36 +625,111 @@ describe('download verification and lock recovery', () => {
 		assert.deepEqual(readdirSync(dir), ['fixture.gguf']);
 	});
 
-	it('waits after takeover and retries when the replacement fails verification', async (t) => {
-		const dir = downloadDir(t);
-		const lock = join(dir, 'fixture.gguf.downloading');
-		const first = gatedResponse('fake-model-', 'bytes');
-		const second = gatedResponse('wrong', ' bytes');
-		const responses = [first.response, second.response, new Response('fake-model-bytes')];
-		globalThis.fetch = async () => responses.shift();
-		const waiting = Promise.withResolvers();
-		t.mock.method(console, 'log', (message) => {
-			if (message.includes('Waiting for another worker')) waiting.resolve();
-		});
+	for (const [title, replacementFirst, corrupt] of [
+		['publishes verified bytes when the original finishes first', false, false],
+		['publishes verified bytes in two requests when the replacement finishes first', true, false],
+		['keeps the verified file when the replacement fails verification after publication', false, true],
+	]) {
+		it(title, async (t) => {
+			const dir = downloadDir(t);
+			const first = gatedResponse('fake-model-', 'bytes');
+			const second = gatedResponse('fake-', corrupt ? 'model-byteS' : 'model-bytes');
+			const responses = [first.response, second.response];
+			let requests = 0;
+			globalThis.fetch = async () => responses[requests++];
 
-		const a = checkedDownload(dir);
-		await first.paused;
-		const partial = readFileSync(lock, 'utf8');
-		utimesSync(lock, 1, 1);
-		const b = checkedDownload(dir);
-		await second.paused;
-		first.release();
-		try {
-			await Promise.race([waiting.promise, a]);
-			assert.equal(partial, 'fake-model-');
-			assert.deepEqual(readdirSync(dir), ['fixture.gguf.downloading']);
-			assert.equal(readFileSync(lock, 'utf8'), 'wrong');
-		} finally {
-			second.release();
-			await Promise.all([a, assert.rejects(b, /does not match the pinned revision/)]);
-		}
-		assert.equal(responses.length, 0);
+			const a = checkedDownload(dir);
+			let b;
+			try {
+				await Promise.race([first.paused, a]);
+				utimesSync(join(dir, 'fixture.gguf.downloading'), 1, 1);
+				b = corrupt
+					? assert.rejects(downloadModel(dir, 'fixture'), /does not match the pinned revision/)
+					: checkedDownload(dir);
+				await Promise.race([second.paused, b]);
+				assert.ok(!readdirSync(dir).includes('fixture.gguf'));
+				if (replacementFirst) {
+					second.release();
+					await b;
+					first.release();
+					await a;
+				} else {
+					first.release();
+					await a;
+					second.release();
+					await b;
+				}
+				assert.equal(requests, 2);
+				assert.equal(readFileSync(join(dir, 'fixture.gguf'), 'utf8'), 'fake-model-bytes');
+				assert.deepEqual(readdirSync(dir), ['fixture.gguf']);
+			} finally {
+				first.release();
+				second.release();
+				await Promise.allSettled([a, b]);
+			}
+		});
+	}
+
+	it('skips the fetch if the model appears during lock acquisition', async (t) => {
+		const dir = downloadDir(t);
+		globalThis.fetch = async () => assert.fail('unexpected download');
+		const download = checkedDownload(dir);
+		writeFileSync(join(dir, 'fixture.gguf'), 'fake-model-bytes');
+		await download;
 		assert.deepEqual(readdirSync(dir), ['fixture.gguf']);
+	});
+
+	it('sweeps stale parts for this model and keeps fresh parts', async (t) => {
+		const dir = downloadDir(t);
+		const old = join(dir, 'fixture.gguf.42.abc.part');
+		const other = join(dir, 'other.gguf.42.abc.part');
+		for (const file of [old, other]) {
+			writeFileSync(file, 'old');
+			utimesSync(file, 1, 1);
+		}
+		writeFileSync(join(dir, 'fixture.gguf.42.def.part'), 'fresh');
+		fakeFetch('fake-model-bytes');
+		await checkedDownload(dir);
+		assert.deepEqual(readdirSync(dir).sort(), ['fixture.gguf', 'fixture.gguf.42.def.part', 'other.gguf.42.abc.part']);
+	});
+
+	it('refreshes an aged lock on the next chunk so another worker waits', async (t) => {
+		const dir = downloadDir(t);
+		const paused = Promise.withResolvers();
+		const resume = Promise.withResolvers();
+		let now = Date.now();
+		t.mock.method(Date, 'now', () => now);
+		async function* body() {
+			yield Buffer.from('fake-');
+			utimesSync(join(dir, 'fixture.gguf.downloading'), 1, 1);
+			now += 2000;
+			yield Buffer.from('model-');
+			paused.resolve();
+			await resume.promise;
+			yield Buffer.from('bytes');
+		}
+		let requests = 0;
+		globalThis.fetch = async () => (++requests === 1 ? { ok: true, body: body() } : new Response('fake-model-bytes'));
+		const a = checkedDownload(dir);
+		await Promise.race([paused.promise, a]);
+		const waiting = Promise.withResolvers();
+		const { open } = fsPromises;
+		t.mock.method(fsPromises, 'open', async (file, flags) => {
+			try {
+				return await open(file, flags);
+			} catch (err) {
+				waiting.resolve(err.code);
+				throw err;
+			}
+		});
+		const b = checkedDownload(dir);
+		try {
+			assert.equal(await Promise.race([waiting.promise, b]), 'EEXIST');
+			assert.equal(requests, 1);
+		} finally {
+			resume.resolve();
+			await Promise.all([a, b]);
+		}
 	});
 
 	it('preserves the replacement file when a displaced request fails', async (t) => {
@@ -673,7 +752,9 @@ describe('download verification and lock recovery', () => {
 		stalled.resolve(new Response('bad'));
 		try {
 			await assert.rejects(displaced, /does not match the pinned revision/);
-			assert.equal(readFileSync(lock, 'utf8'), 'fake-model-');
+			const parts = readdirSync(dir).filter((name) => name.endsWith('.part'));
+			assert.equal(parts.length, 1);
+			assert.equal(readFileSync(join(dir, parts[0]), 'utf8'), 'fake-model-');
 		} finally {
 			current.release();
 			await owner;
@@ -695,6 +776,58 @@ describe('download verification and lock recovery', () => {
 			return true;
 		});
 		assert.deepEqual(readdirSync(dir), []);
+	});
+
+	it('preserves the mismatch when staging cleanup fails', async (t) => {
+		const dir = downloadDir(t);
+		const { unlink } = fsPromises;
+		let injected = false;
+		t.mock.method(fsPromises, 'unlink', async (file) => {
+			if (file.endsWith('.part')) {
+				injected = true;
+				throw new Error('cleanup failed');
+			}
+			return unlink(file);
+		});
+		fakeFetch('fake-model-byteS');
+		await assert.rejects(downloadModel(dir, 'fixture'), /does not match the pinned revision/);
+		assert.ok(injected);
+		const remaining = readdirSync(dir);
+		assert.equal(remaining.length, 1);
+		assert.ok(remaining[0].endsWith('.part'));
+	});
+
+	function failClose(t) {
+		const { open } = fsPromises;
+		const closed = [];
+		t.mock.method(fsPromises, 'open', async (file, flags) => {
+			const handle = await open(file, flags);
+			const close = handle.close.bind(handle);
+			handle.close = async () => {
+				await close();
+				closed.push(file);
+				throw new Error('close failed');
+			};
+			return handle;
+		});
+		return closed;
+	}
+
+	it('preserves the mismatch when closing the download files fails', async (t) => {
+		const dir = downloadDir(t);
+		const closed = failClose(t);
+		fakeFetch('fake-model-byteS');
+		await assert.rejects(downloadModel(dir, 'fixture'), /does not match the pinned revision/);
+		assert.equal(closed.length, 2);
+		assert.deepEqual(readdirSync(dir), []);
+	});
+
+	it('propagates a close failure without an earlier error', async (t) => {
+		const dir = downloadDir(t);
+		const closed = failClose(t);
+		fakeFetch('fake-model-bytes');
+		await assert.rejects(downloadModel(dir, 'fixture'), /close failed/);
+		assert.equal(closed.length, 2);
 	});
 
 	it('rejects extra bytes even when the digest matches', async (t) => {
@@ -726,10 +859,9 @@ describe('download verification and lock recovery', () => {
 	it('reclaims a stale .downloading lock left by a dead worker', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'hfe-test-'));
 		try {
-			// Writes keep the lock's mtime fresh. Backdate it to simulate
-			// a worker killed mid-download (SIGKILL/OOM leaves no catch cleanup).
+			// Backdate the lock to simulate a worker killed before cleanup.
 			const lockFile = join(dir, 'fixture.gguf.downloading');
-			writeFileSync(lockFile, 'partial');
+			writeFileSync(lockFile, '');
 			const past = new Date(Date.now() - 120_000);
 			utimesSync(lockFile, past, past);
 

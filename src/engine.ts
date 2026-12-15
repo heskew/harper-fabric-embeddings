@@ -9,9 +9,9 @@
  * engines stay independent through the shared native code).
  */
 
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, renameSync, type Stats, statSync, unlinkSync } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import fsPromises, { type FileHandle } from 'node:fs/promises';
 import { assertDeclaredPooling, POOLING_NAMES, type PoolingName } from './gguf.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -733,8 +733,7 @@ async function resolveModelPath(dir: string, modelName: string): Promise<string>
 }
 
 /**
- * Writes keep the lock's mtime fresh. Reclaim a download that wrote nothing
- * for LOCK_STALE_MS (a dead owner or a stalled stream).
+ * Progress refreshes the lock's mtime so waiters can reclaim a dead or stalled download.
  */
 const LOCK_STALE_MS = 60_000;
 
@@ -744,8 +743,7 @@ const DOWNLOAD_WAIT_TIMEOUT_MS = 300_000;
 /**
  * Download a model from Hugging Face.
  *
- * Cross-worker coordination: exclusive creation of `<file>.downloading` elects
- * one downloader. A stalled owner that detects a takeover does not publish.
+ * Exclusive creation of `<file>.downloading` elects a downloader.
  * Waiters poll and retry if the lock vanishes without a final file.
  */
 export async function downloadModel(dir: string, modelName = 'nomic-embed-text'): Promise<string> {
@@ -757,30 +755,31 @@ export async function downloadModel(dir: string, modelName = 'nomic-embed-text')
 	mkdirSync(dir, { recursive: true });
 
 	const destPath = path.join(dir, config.file);
-
-	// Already downloaded
-	if (existsSync(destPath)) return destPath;
-
-	const tmpPath = destPath + '.downloading';
+	const lockPath = destPath + '.downloading';
 	const deadline = Date.now() + DOWNLOAD_WAIT_TIMEOUT_MS;
 
 	while (true) {
-		reclaimStaleLock(tmpPath);
+		if (existsSync(destPath)) return destPath;
+		reclaimStaleLock(lockPath);
 
-		// Try to exclusively create the temp file — only one worker wins
 		let lockHandle;
 		try {
-			lockHandle = await open(tmpPath, 'wx');
+			lockHandle = await fsPromises.open(lockPath, 'wx');
 		} catch {
 			// Another worker is downloading — wait for it to finish or fail
 			console.log(`[harper-fabric-embeddings] Waiting for another worker to finish downloading ${config.file}...`);
-			const outcome = await waitForDownload(destPath, tmpPath, deadline);
+			const outcome = await waitForDownload(destPath, lockPath, deadline);
 			if (outcome === 'complete') return destPath;
 			continue; // lock vanished or went stale without a final file — take over
 		}
 
-		// We won the lock — download the model
+		let stagingPath = '';
+		let stagingHandle: FileHandle | undefined;
+		let failed = false;
 		try {
+			await removeStaleParts(dir, config.file);
+			if (existsSync(destPath)) return destPath;
+
 			console.log(`[harper-fabric-embeddings] Downloading ${config.file} from Hugging Face...`);
 
 			const url = `https://huggingface.co/${config.repo}/resolve/${config.revision}/${config.file}`;
@@ -801,14 +800,22 @@ export async function downloadModel(dir: string, modelName = 'nomic-embed-text')
 				throw new Error(`Download failed: ${response.status} ${response.statusText} — ${url}${hint}`);
 			}
 
+			stagingPath = `${destPath}.${process.pid}.${randomBytes(16).toString('hex')}.part`;
+			stagingHandle = await fsPromises.open(stagingPath, 'wx');
 			const hash = createHash('sha256');
+			let lastRefresh = 0;
 			for await (const chunk of response.body!) {
 				hash.update(chunk);
-				await lockHandle.writeFile(chunk);
+				await stagingHandle.writeFile(chunk);
+				const now = Date.now();
+				if (now - lastRefresh >= 1000) {
+					const time = new Date(now);
+					await lockHandle.utimes(time, time);
+					lastRefresh = now;
+				}
 			}
 			const sha256 = hash.digest('hex');
-			const lock = await lockHandle.stat();
-			const { size } = lock;
+			const { size } = await stagingHandle.stat();
 			if (size !== config.size || sha256 !== config.sha256) {
 				throw new Error(
 					`harper-fabric-embeddings: downloaded ${config.file} for ${modelName} does not match the pinned revision ${config.revision}: ` +
@@ -817,39 +824,50 @@ export async function downloadModel(dir: string, modelName = 'nomic-embed-text')
 				);
 			}
 
-			if (!ownsLock(tmpPath, lock)) {
-				console.warn(`[harper-fabric-embeddings] Download lock taken over: ${tmpPath}`);
-				continue;
-			}
-			// The last write refreshed mtime. A new takeover needs LOCK_STALE_MS
-			// of inactivity, so rename atomically on the same filesystem without yielding.
-			renameSync(tmpPath, destPath);
+			// Rename only this download's verified staging file into place (same directory, same filesystem).
+			renameSync(stagingPath, destPath);
 			console.log(`[harper-fabric-embeddings] Downloaded ${config.file} to ${destPath}`);
+			return destPath;
 		} catch (err) {
-			try {
-				if (ownsLock(tmpPath, await lockHandle.stat())) unlinkSync(tmpPath);
-			} catch {
-				// Preserve the download error if cleanup fails.
-			}
+			// Preserve the download error if cleanup or close fails.
+			failed = true;
+			if (stagingHandle) await fsPromises.unlink(stagingPath).catch(() => {});
 			throw err;
 		} finally {
-			await lockHandle.close();
+			// Releasing the lock after a takeover can at worst cause another download, never unverified bytes.
+			await fsPromises.unlink(lockPath).catch(() => {});
+			await closeDownloadFiles(lockHandle, stagingHandle, failed);
 		}
-
-		return destPath;
 	}
 }
 
-function ownsLock(tmpPath: string, lock: Stats): boolean {
-	const current = statSync(tmpPath, { throwIfNoEntry: false });
-	return current?.dev === lock.dev && current.ino === lock.ino;
+async function closeDownloadFiles(lock: FileHandle, staging: FileHandle | undefined, failed: boolean): Promise<void> {
+	const results = await Promise.allSettled([lock, staging].map(async (file) => file?.close()));
+	for (const result of results) {
+		if (!failed && result.status === 'rejected') throw result.reason;
+	}
 }
 
-function reclaimStaleLock(tmpPath: string): void {
+async function removeStaleParts(dir: string, file: string): Promise<void> {
+	const entries = await fsPromises.readdir(dir, { withFileTypes: true }).catch(() => []);
+	const prefix = file + '.';
+	for (const entry of entries) {
+		if (!entry.isFile() || !entry.name.startsWith(prefix) || !entry.name.slice(prefix.length).endsWith('.part'))
+			continue;
+		const stagingPath = path.join(dir, entry.name);
+		try {
+			if (Date.now() - statSync(stagingPath).mtimeMs > LOCK_STALE_MS) unlinkSync(stagingPath);
+		} catch {
+			// Another worker may have published or removed it.
+		}
+	}
+}
+
+function reclaimStaleLock(lockPath: string): void {
 	try {
-		if (Date.now() - statSync(tmpPath).mtimeMs > LOCK_STALE_MS) {
-			console.warn(`[harper-fabric-embeddings] Reclaiming stale download lock ${tmpPath}`);
-			unlinkSync(tmpPath);
+		if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
+			console.warn(`[harper-fabric-embeddings] Reclaiming stale download lock ${lockPath}`);
+			unlinkSync(lockPath);
 		}
 	} catch {
 		// No lock file (or it vanished between stat and unlink) — nothing to reclaim.
@@ -861,14 +879,14 @@ function reclaimStaleLock(tmpPath: string): void {
  * stale without a final file (`'retry'` — the caller retakes the lock), or the
  * deadline passes (throws).
  */
-async function waitForDownload(destPath: string, tmpPath: string, deadline: number): Promise<'complete' | 'retry'> {
+async function waitForDownload(destPath: string, lockPath: string, deadline: number): Promise<'complete' | 'retry'> {
 	while (true) {
 		if (existsSync(destPath)) return 'complete';
 		let lockAlive: boolean;
 		try {
-			lockAlive = Date.now() - statSync(tmpPath).mtimeMs <= LOCK_STALE_MS;
+			lockAlive = Date.now() - statSync(lockPath).mtimeMs <= LOCK_STALE_MS;
 		} catch {
-			// Lock gone: the winner either renamed to destPath (check again) or failed.
+			// Check again in case the downloader published before releasing the lock.
 			return existsSync(destPath) ? 'complete' : 'retry';
 		}
 		if (!lockAlive) return 'retry';
