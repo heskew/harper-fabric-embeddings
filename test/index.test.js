@@ -9,6 +9,7 @@
 
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash, Hash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import fsPromises, { rm } from 'node:fs/promises';
@@ -609,7 +610,7 @@ describe('download verification and lock recovery', () => {
 		try {
 			await Promise.race([chunks.paused, download]);
 			const [part] = readdirSync(dir).filter((name) => name.endsWith('.part'));
-			assert.match(part, /^fixture\.gguf\.\d+\.[0-9a-f]+\.part$/);
+			assert.match(part, /^fixture\.gguf\.\d+\.[0-9a-f]{32}\.part$/);
 			assert.equal(part.split('.')[2], String(process.pid));
 			assert.equal(readFileSync(join(dir, part), 'utf8'), 'fake-model-');
 			assert.equal(readFileSync(join(dir, 'fixture.gguf.downloading')).length, 0);
@@ -642,7 +643,7 @@ describe('download verification and lock recovery', () => {
 			let b;
 			try {
 				await Promise.race([first.paused, a]);
-				utimesSync(join(dir, 'fixture.gguf.downloading'), 1, 1);
+				for (const name of readdirSync(dir)) utimesSync(join(dir, name), 1, 1);
 				b = corrupt
 					? assert.rejects(downloadModel(dir, 'fixture'), /does not match the pinned revision/)
 					: checkedDownload(dir);
@@ -679,18 +680,53 @@ describe('download verification and lock recovery', () => {
 		assert.deepEqual(readdirSync(dir), ['fixture.gguf']);
 	});
 
-	it('sweeps stale parts for this model and keeps fresh parts', async (t) => {
+	it('sweeps a stale part after process exit and keeps fresh and unrelated files', async (t) => {
 		const dir = downloadDir(t);
-		const old = join(dir, 'fixture.gguf.42.abc.part');
-		const other = join(dir, 'other.gguf.42.abc.part');
-		for (const file of [old, other]) {
-			writeFileSync(file, 'old');
-			utimesSync(file, 1, 1);
+		const child = spawnSync(process.execPath, ['-e', '']);
+		assert.equal(child.status, 0);
+		const suffix = `${child.pid}.${'a'.repeat(32)}.part`;
+		const old = `fixture.gguf.${suffix}`;
+		const other = `other.gguf.${suffix}`;
+		const unrelated = `fixture.gguf.${child.pid}.abc.part`;
+		const fresh = `fixture.gguf.${child.pid}.${'b'.repeat(32)}.part`;
+		for (const name of [old, other, unrelated]) {
+			writeFileSync(join(dir, name), 'old');
+			utimesSync(join(dir, name), 1, 1);
 		}
-		writeFileSync(join(dir, 'fixture.gguf.42.def.part'), 'fresh');
+		writeFileSync(join(dir, fresh), 'fresh');
 		fakeFetch('fake-model-bytes');
 		await checkedDownload(dir);
-		assert.deepEqual(readdirSync(dir).sort(), ['fixture.gguf', 'fixture.gguf.42.def.part', 'other.gguf.42.abc.part']);
+		assert.deepEqual(readdirSync(dir).sort(), ['fixture.gguf', fresh, other, unrelated].sort());
+	});
+
+	it('keeps stale parts of live owners without probing its own pid', async (t) => {
+		const dir = downloadDir(t);
+		const parts = [process.pid, process.ppid].map((pid) => `fixture.gguf.${pid}.${'a'.repeat(32)}.part`);
+		for (const name of parts) {
+			writeFileSync(join(dir, name), 'old');
+			utimesSync(join(dir, name), 1, 1);
+		}
+		const kill = t.mock.method(process, 'kill');
+		fakeFetch('fake-model-bytes');
+		await checkedDownload(dir);
+		assert.deepEqual(readdirSync(dir).sort(), ['fixture.gguf', ...parts].sort());
+		assert.deepEqual(
+			kill.mock.calls.map((call) => call.arguments),
+			[[process.ppid, 0]]
+		);
+	});
+
+	it('keeps stale parts whose owner cannot be confirmed as exited', async (t) => {
+		const dir = downloadDir(t);
+		const part = `fixture.gguf.${process.ppid}.${'b'.repeat(32)}.part`;
+		writeFileSync(join(dir, part), 'old');
+		utimesSync(join(dir, part), 1, 1);
+		t.mock.method(process, 'kill', () => {
+			throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+		});
+		fakeFetch('fake-model-bytes');
+		await checkedDownload(dir);
+		assert.ok(readdirSync(dir).includes(part));
 	});
 
 	it('refreshes an aged lock on the next chunk so another worker waits', async (t) => {
@@ -797,7 +833,7 @@ describe('download verification and lock recovery', () => {
 		assert.ok(remaining[0].endsWith('.part'));
 	});
 
-	function failClose(t) {
+	function failStagingClose(t) {
 		const { open } = fsPromises;
 		const closed = [];
 		t.mock.method(fsPromises, 'open', async (file, flags) => {
@@ -806,28 +842,29 @@ describe('download verification and lock recovery', () => {
 			handle.close = async () => {
 				await close();
 				closed.push(file);
-				throw new Error('close failed');
+				if (file.endsWith('.part')) throw new Error('staging close failed');
 			};
 			return handle;
 		});
 		return closed;
 	}
 
-	it('preserves the mismatch when closing the download files fails', async (t) => {
+	it('preserves the mismatch when staging close fails', async (t) => {
 		const dir = downloadDir(t);
-		const closed = failClose(t);
+		const closed = failStagingClose(t);
 		fakeFetch('fake-model-byteS');
 		await assert.rejects(downloadModel(dir, 'fixture'), /does not match the pinned revision/);
 		assert.equal(closed.length, 2);
 		assert.deepEqual(readdirSync(dir), []);
 	});
 
-	it('propagates a close failure without an earlier error', async (t) => {
+	it('rejects without publishing when staging close fails', async (t) => {
 		const dir = downloadDir(t);
-		const closed = failClose(t);
+		const closed = failStagingClose(t);
 		fakeFetch('fake-model-bytes');
-		await assert.rejects(downloadModel(dir, 'fixture'), /close failed/);
+		await assert.rejects(downloadModel(dir, 'fixture'), /staging close failed/);
 		assert.equal(closed.length, 2);
+		assert.deepEqual(readdirSync(dir), []);
 	});
 
 	it('rejects extra bytes even when the digest matches', async (t) => {

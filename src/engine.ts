@@ -775,7 +775,7 @@ export async function downloadModel(dir: string, modelName = 'nomic-embed-text')
 
 		let stagingPath = '';
 		let stagingHandle: FileHandle | undefined;
-		let failed = false;
+		let closeStarted = false;
 		try {
 			await removeStaleParts(dir, config.file);
 			if (existsSync(destPath)) return destPath;
@@ -824,27 +824,33 @@ export async function downloadModel(dir: string, modelName = 'nomic-embed-text')
 				);
 			}
 
+			closeStarted = true;
+			await stagingHandle.close();
 			// Rename only this download's verified staging file into place (same directory, same filesystem).
 			renameSync(stagingPath, destPath);
 			console.log(`[harper-fabric-embeddings] Downloaded ${config.file} to ${destPath}`);
 			return destPath;
 		} catch (err) {
-			// Preserve the download error if cleanup or close fails.
-			failed = true;
-			if (stagingHandle) await fsPromises.unlink(stagingPath).catch(() => {});
+			// Preserve the download error if cleanup fails.
+			if (stagingHandle) {
+				if (!closeStarted) await stagingHandle.close().catch(() => {});
+				await fsPromises.unlink(stagingPath).catch(() => {});
+			}
 			throw err;
 		} finally {
-			// Releasing the lock after a takeover can at worst cause another download, never unverified bytes.
+			await lockHandle.close().catch(() => {});
+			// Releasing the lock after a takeover can let another download start.
 			await fsPromises.unlink(lockPath).catch(() => {});
-			await closeDownloadFiles(lockHandle, stagingHandle, failed);
 		}
 	}
 }
 
-async function closeDownloadFiles(lock: FileHandle, staging: FileHandle | undefined, failed: boolean): Promise<void> {
-	const results = await Promise.allSettled([lock, staging].map(async (file) => file?.close()));
-	for (const result of results) {
-		if (!failed && result.status === 'rejected') throw result.reason;
+function ownerExited(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException).code === 'ESRCH';
 	}
 }
 
@@ -852,11 +858,14 @@ async function removeStaleParts(dir: string, file: string): Promise<void> {
 	const entries = await fsPromises.readdir(dir, { withFileTypes: true }).catch(() => []);
 	const prefix = file + '.';
 	for (const entry of entries) {
-		if (!entry.isFile() || !entry.name.startsWith(prefix) || !entry.name.slice(prefix.length).endsWith('.part'))
-			continue;
+		if (!entry.isFile() || !entry.name.startsWith(prefix)) continue;
+		const match = /^(\d+)\.[0-9a-f]{32}\.part$/.exec(entry.name.slice(prefix.length));
+		if (!match) continue;
+		const pid = Number(match[1]);
+		if (pid === process.pid) continue;
 		const stagingPath = path.join(dir, entry.name);
 		try {
-			if (Date.now() - statSync(stagingPath).mtimeMs > LOCK_STALE_MS) unlinkSync(stagingPath);
+			if (Date.now() - statSync(stagingPath).mtimeMs > LOCK_STALE_MS && ownerExited(pid)) unlinkSync(stagingPath);
 		} catch {
 			// Another worker may have published or removed it.
 		}
