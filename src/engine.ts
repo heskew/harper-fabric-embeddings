@@ -9,9 +9,11 @@
  * engines stay independent through the shared native code).
  */
 
+import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
 import { assertDeclaredPooling, POOLING_NAMES, type PoolingName } from './gguf.js';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +24,9 @@ import path from 'node:path';
 interface ModelConfig {
 	repo: string;
 	file: string;
+	revision: string;
+	size: number;
+	sha256: string;
 	templates?: EmbedTemplates;
 }
 
@@ -183,14 +188,23 @@ const MODELS: Record<string, ModelConfig> = {
 	'nomic-embed-text': {
 		repo: 'nomic-ai/nomic-embed-text-v1.5-GGUF',
 		file: 'nomic-embed-text-v1.5.Q4_K_M.gguf',
+		revision: '0188c9bf409793f810680a5a431e7b899c46104c',
+		size: 84106624,
+		sha256: 'd4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac',
 		templates: NOMIC_TEMPLATES,
 	},
 	'nomic-embed-text-v2-moe': {
 		repo: 'nomic-ai/nomic-embed-text-v2-moe-GGUF',
 		file: 'nomic-embed-text-v2-moe.Q4_K_M.gguf',
+		revision: 'ffbcf4c99e5d617dda10ec8c0e9f75754b0cbb80',
+		size: 344120288,
+		sha256: 'b5fb2811647b8ef461519a68a3bf67014a84a66a130c8a2af9413ff9f06d3f22',
 		templates: NOMIC_TEMPLATES,
 	},
 };
+
+// Internal export for tests to register small download fixtures.
+export { MODELS as _models };
 
 // ─── Shared native binding registry ─────────────────────────────────────────
 
@@ -775,7 +789,7 @@ export async function downloadModel(dir: string, modelName = 'nomic-embed-text')
 			console.log(`[harper-fabric-embeddings] Downloading ${config.file} from Hugging Face...`);
 			await lockHandle.close();
 
-			const url = `https://huggingface.co/${config.repo}/resolve/main/${config.file}`;
+			const url = `https://huggingface.co/${config.repo}/resolve/${config.revision}/${config.file}`;
 			// HuggingFace 403s anonymous large-file (CDN) downloads in some
 			// environments; a free account token clears it. undici strips the
 			// Authorization header on the cross-origin redirect to the CDN, so the
@@ -793,8 +807,24 @@ export async function downloadModel(dir: string, modelName = 'nomic-embed-text')
 				throw new Error(`Download failed: ${response.status} ${response.statusText} — ${url}${hint}`);
 			}
 
+			const hash = createHash('sha256');
+			const hashStream = new Transform({
+				transform(chunk, _encoding, callback) {
+					hash.update(chunk);
+					callback(null, chunk);
+				},
+			});
 			const fileStream = createWriteStream(tmpPath);
-			await pipeline(response.body!, fileStream);
+			await pipeline(response.body!, hashStream, fileStream);
+			const sha256 = hash.digest('hex');
+			const size = fileStream.bytesWritten;
+			if (size !== config.size || sha256 !== config.sha256) {
+				throw new Error(
+					`harper-fabric-embeddings: downloaded ${config.file} for ${modelName} does not match the pinned revision ${config.revision}: ` +
+						`expected sha256 ${config.sha256} (${config.size} bytes), got ${sha256} (${size} bytes). ` +
+						'Retry the download and report the mismatch if it persists.'
+				);
+			}
 
 			// Rename to final path (atomic on same filesystem)
 			await rename(tmpPath, destPath);

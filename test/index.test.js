@@ -7,12 +7,14 @@
  * Without MODEL_PATH, only unit tests (error handling, binary discovery) run.
  */
 
-import { describe, it, before, after, afterEach } from 'node:test';
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { _models } from '../dist/engine.js';
 import {
 	init,
 	embed,
@@ -71,6 +73,17 @@ describe('error handling', () => {
 });
 
 describe('downloadModel', () => {
+	it('pins the shipped model revisions, sizes and SHA-256 digests', () => {
+		const v1 = _models['nomic-embed-text'];
+		assert.equal(v1.revision, '0188c9bf409793f810680a5a431e7b899c46104c');
+		assert.equal(v1.size, 84106624);
+		assert.equal(v1.sha256, 'd4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac');
+		const v2 = _models['nomic-embed-text-v2-moe'];
+		assert.equal(v2.revision, 'ffbcf4c99e5d617dda10ec8c0e9f75754b0cbb80');
+		assert.equal(v2.size, 344120288);
+		assert.equal(v2.sha256, 'b5fb2811647b8ef461519a68a3bf67014a84a66a130c8a2af9413ff9f06d3f22');
+	});
+
 	it('throws for unknown model name', async () => {
 		await assert.rejects(() => downloadModel('/tmp', 'nonexistent-model'), /Unknown model/);
 	});
@@ -523,8 +536,22 @@ describe('decodeAndEmbed', () => {
 	});
 });
 
-describe('download lock recovery', () => {
+describe('download verification and lock recovery', () => {
 	const originalFetch = globalThis.fetch;
+
+	function sha256(content) {
+		return createHash('sha256').update(content).digest('hex');
+	}
+
+	beforeEach(() => {
+		_models.fixture = {
+			repo: 'test/fixture',
+			file: 'fixture.gguf',
+			revision: '0123456789abcdef0123456789abcdef01234567',
+			size: 16,
+			sha256: sha256('fake-model-bytes'),
+		};
+	});
 
 	function fakeFetch(content) {
 		globalThis.fetch = async () => new Response(content);
@@ -532,6 +559,62 @@ describe('download lock recovery', () => {
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
+		delete _models.fixture;
+	});
+
+	function downloadDir(t) {
+		const dir = mkdtempSync(join(tmpdir(), 'hfe-test-'));
+		t.after(() => rm(dir, { recursive: true }));
+		return dir;
+	}
+
+	it('downloads matching chunks from the pinned revision and publishes the file', async (t) => {
+		const dir = downloadDir(t);
+		globalThis.fetch = async (url) => {
+			assert.equal(url, `https://huggingface.co/test/fixture/resolve/${_models.fixture.revision}/fixture.gguf`);
+			return new Response(
+				new ReadableStream({
+					start(controller) {
+						controller.enqueue(Buffer.from('fake-model-'));
+						controller.enqueue(Buffer.from('bytes'));
+						controller.close();
+					},
+				})
+			);
+		};
+		const result = await downloadModel(dir, 'fixture');
+		assert.equal(result, join(dir, 'fixture.gguf'));
+		assert.equal(readFileSync(result, 'utf8'), 'fake-model-bytes');
+		assert.deepEqual(readdirSync(dir), ['fixture.gguf']);
+	});
+
+	it('rejects same-size corruption and removes the partial file', async (t) => {
+		const dir = downloadDir(t);
+		fakeFetch('fake-model-byteS');
+		await assert.rejects(downloadModel(dir, 'fixture'), (err) => {
+			assert.ok(err.message.includes('harper-fabric-embeddings'));
+			assert.ok(err.message.includes('fixture.gguf for fixture'));
+			assert.ok(err.message.includes(`pinned revision ${_models.fixture.revision}`));
+			assert.ok(err.message.includes(`expected sha256 ${sha256('fake-model-bytes')} (16 bytes)`));
+			assert.ok(err.message.includes(`got ${sha256('fake-model-byteS')} (16 bytes)`));
+			assert.ok(err.message.includes('Retry'));
+			assert.ok(err.message.includes('report'));
+			return true;
+		});
+		assert.deepEqual(readdirSync(dir), []);
+	});
+
+	it('rejects extra bytes even when the digest matches', async (t) => {
+		const dir = downloadDir(t);
+		const extra = 'fake-model-bytes!';
+		_models.fixture.sha256 = sha256(extra);
+		fakeFetch(extra);
+		await assert.rejects(downloadModel(dir, 'fixture'), (err) => {
+			assert.ok(err.message.includes(`expected sha256 ${_models.fixture.sha256} (16 bytes)`));
+			assert.ok(err.message.includes(`got ${_models.fixture.sha256} (17 bytes)`));
+			return true;
+		});
+		assert.deepEqual(readdirSync(dir), []);
 	});
 
 	it('reclaims a stale .downloading lock left by a dead worker', async () => {
@@ -539,14 +622,14 @@ describe('download lock recovery', () => {
 		try {
 			// A live download keeps the lock's mtime fresh; backdate it to simulate
 			// a worker killed mid-download (SIGKILL/OOM leaves no catch cleanup).
-			const lockFile = join(dir, 'nomic-embed-text-v1.5.Q4_K_M.gguf.downloading');
+			const lockFile = join(dir, 'fixture.gguf.downloading');
 			writeFileSync(lockFile, 'partial');
 			const past = new Date(Date.now() - 120_000);
 			utimesSync(lockFile, past, past);
 
 			fakeFetch('fake-model-bytes');
-			const result = await downloadModel(dir, 'nomic-embed-text');
-			assert.equal(result, join(dir, 'nomic-embed-text-v1.5.Q4_K_M.gguf'));
+			const result = await downloadModel(dir, 'fixture');
+			assert.equal(result, join(dir, 'fixture.gguf'));
 			assert.equal(readFileSync(result, 'utf8'), 'fake-model-bytes');
 		} finally {
 			await rm(dir, { recursive: true });
@@ -568,9 +651,9 @@ describe('download lock recovery', () => {
 			// makes the no-token half of this test fail spuriously.
 			delete process.env.HUGGING_FACE_HUB_TOKEN;
 			process.env.HF_TOKEN = 'hf_unit_test_token';
-			await downloadModel(dir1, 'nomic-embed-text');
+			await downloadModel(dir1, 'fixture');
 			delete process.env.HF_TOKEN;
-			await downloadModel(dir2, 'nomic-embed-text');
+			await downloadModel(dir2, 'fixture');
 			assert.deepEqual(seen, ['Bearer hf_unit_test_token', undefined]);
 		} finally {
 			if (savedToken === undefined) delete process.env.HF_TOKEN;
@@ -600,14 +683,14 @@ describe('download lock recovery', () => {
 	it('a waiting worker takes over when the downloader fails without producing a file', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'hfe-test-'));
 		try {
-			const lockFile = join(dir, 'nomic-embed-text-v1.5.Q4_K_M.gguf.downloading');
+			const lockFile = join(dir, 'fixture.gguf.downloading');
 			writeFileSync(lockFile, '');
 			// Simulate the winning worker dying: lock vanishes, no final file appears
 			setTimeout(() => unlinkSync(lockFile), 300);
 
-			fakeFetch('recovered-model-bytes');
-			const result = await downloadModel(dir, 'nomic-embed-text');
-			assert.equal(readFileSync(result, 'utf8'), 'recovered-model-bytes');
+			fakeFetch('fake-model-bytes');
+			const result = await downloadModel(dir, 'fixture');
+			assert.equal(readFileSync(result, 'utf8'), 'fake-model-bytes');
 		} finally {
 			await rm(dir, { recursive: true });
 		}
