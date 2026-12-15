@@ -859,7 +859,7 @@ async function removeStaleParts(dir: string, file: string): Promise<void> {
 	const prefix = file + '.';
 	for (const entry of entries) {
 		if (!entry.isFile() || !entry.name.startsWith(prefix)) continue;
-		const match = /^(\d+)\.[0-9a-f]{32}\.part$/.exec(entry.name.slice(prefix.length));
+		const match = /^([1-9][0-9]*)\.[0-9a-f]{32}\.part$/.exec(entry.name.slice(prefix.length));
 		if (!match) continue;
 		const pid = Number(match[1]);
 		if (pid === process.pid) continue;

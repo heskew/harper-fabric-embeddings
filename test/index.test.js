@@ -689,14 +689,15 @@ describe('download verification and lock recovery', () => {
 		const other = `other.gguf.${suffix}`;
 		const unrelated = `fixture.gguf.${child.pid}.abc.part`;
 		const fresh = `fixture.gguf.${child.pid}.${'b'.repeat(32)}.part`;
-		for (const name of [old, other, unrelated]) {
+		const padded = `fixture.gguf.0${child.pid}.${'a'.repeat(32)}.part`;
+		for (const name of [old, other, unrelated, padded]) {
 			writeFileSync(join(dir, name), 'old');
 			utimesSync(join(dir, name), 1, 1);
 		}
 		writeFileSync(join(dir, fresh), 'fresh');
 		fakeFetch('fake-model-bytes');
 		await checkedDownload(dir);
-		assert.deepEqual(readdirSync(dir).sort(), ['fixture.gguf', fresh, other, unrelated].sort());
+		assert.deepEqual(readdirSync(dir).sort(), ['fixture.gguf', fresh, other, unrelated, padded].sort());
 	});
 
 	it('keeps stale parts of live owners without probing its own pid', async (t) => {
@@ -716,18 +717,24 @@ describe('download verification and lock recovery', () => {
 		);
 	});
 
-	it('keeps stale parts whose owner cannot be confirmed as exited', async (t) => {
-		const dir = downloadDir(t);
-		const part = `fixture.gguf.${process.ppid}.${'b'.repeat(32)}.part`;
-		writeFileSync(join(dir, part), 'old');
-		utimesSync(join(dir, part), 1, 1);
-		t.mock.method(process, 'kill', () => {
-			throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+	for (const code of ['EPERM', 'EINVAL']) {
+		it(`keeps stale parts whose owner probe fails with ${code}`, async (t) => {
+			const dir = downloadDir(t);
+			const part = `fixture.gguf.${process.ppid}.${'b'.repeat(32)}.part`;
+			writeFileSync(join(dir, part), 'old');
+			utimesSync(join(dir, part), 1, 1);
+			const kill = t.mock.method(process, 'kill', () => {
+				throw Object.assign(new Error(`probe failed: ${code}`), { code });
+			});
+			fakeFetch('fake-model-bytes');
+			await checkedDownload(dir);
+			assert.deepEqual(
+				kill.mock.calls.map((call) => call.arguments),
+				[[process.ppid, 0]]
+			);
+			assert.ok(readdirSync(dir).includes(part));
 		});
-		fakeFetch('fake-model-bytes');
-		await checkedDownload(dir);
-		assert.ok(readdirSync(dir).includes(part));
-	});
+	}
 
 	it('refreshes an aged lock on the next chunk so another worker waits', async (t) => {
 		const dir = downloadDir(t);
